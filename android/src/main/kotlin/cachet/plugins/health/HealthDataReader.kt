@@ -594,7 +594,23 @@ class HealthDataReader(
 
         for (rec in filteredRecords) {
             val record = rec as ExerciseSessionRecord
-            
+
+            // Guard: Health Connect's TimeRangeFilter.between(start, end) throws
+            // IllegalArgumentException("startTime must be before endTime") for a
+            // zero- or negative-duration session. Without this, one malformed
+            // ExerciseSession makes the enrichment reads below throw; the caller's
+            // blanket catch then returns an empty list, so ALL workouts disappear
+            // — not just the bad record. Skip malformed records so valid workouts
+            // still load.
+            if (!record.startTime.isBefore(record.endTime)) {
+                Log.w(
+                    "FLUTTER_HEALTH::WARNING",
+                    "Skipping malformed workout ${record.metadata.id}: startTime " +
+                        "(${record.startTime}) is not before endTime (${record.endTime})"
+                )
+                continue
+            }
+
             // Get distance data
             val distanceRequest = healthConnectClient.readRecords(
                 ReadRecordsRequest(
