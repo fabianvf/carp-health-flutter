@@ -35,6 +35,30 @@ class HealthDataReader(
     private val recordingFilter = HealthRecordingFilter()
 
     /**
+     * Builds a TimeRangeFilter for a read, GUARDING against a non-ordered
+     * window. Every read in this class funnels its
+     * window through here, so a `start >= end` pair — whether it came from our
+     * own query bounds or from a stored record's own (wonky) timestamps — is
+     * corrected once, centrally, instead of throwing and letting the blanket
+     * catch empty the whole read. A correction is logged at WARN
+     * (`FLUTTER_HEALTH::TRF`) so it is visible, never silent. See
+     * [orderWindow] for the pure, unit-tested normalization.
+     */
+    private fun safeBetween(site: String, start: Instant, end: Instant): TimeRangeFilter {
+        val w = orderWindow(start, end)
+        if (w.corrected) {
+            Log.w(
+                "FLUTTER_HEALTH::TRF",
+                "[$site] corrected NON-ORDERED window: in(start=$start end=$end " +
+                    "deltaMs=${end.toEpochMilli() - start.toEpochMilli()}) -> " +
+                    "out(start=${w.start} end=${w.end}) — guarded so the read " +
+                    "is not emptied",
+            )
+        }
+        return TimeRangeFilter.between(w.start, w.end)
+    }
+
+    /**
      * Retrieves all health data points of a specified type within a given time range.
      * Handles pagination for large datasets and applies recording method filtering.
      * Supports special processing for workout and sleep data.
@@ -84,7 +108,7 @@ class HealthDataReader(
                     // Set up the initial request to read health records
                     var request = ReadRecordsRequest(
                         recordType = classType,
-                        timeRangeFilter = TimeRangeFilter.between(startTime, endTime),
+                        timeRangeFilter = safeBetween("getData.$dataType.read", startTime, endTime),
                     )
 
                     var response = healthConnectClient.readRecords(request)
@@ -97,7 +121,7 @@ class HealthDataReader(
                     while (!pageToken.isNullOrEmpty()) {
                         request = ReadRecordsRequest(
                             recordType = classType,
-                            timeRangeFilter = TimeRangeFilter.between(startTime, endTime),
+                            timeRangeFilter = safeBetween("getData.$dataType.page", startTime, endTime),
                             pageToken = pageToken
                         )
                         response = healthConnectClient.readRecords(request)
@@ -126,11 +150,32 @@ class HealthDataReader(
                 }
                 Handler(context.mainLooper).run { result.success(healthConnectData) }
             } catch (e: Exception) {
-                Log.i(
-                    "FLUTTER_HEALTH::ERROR",
-                    "Unable to return $dataType due to the following exception:"
-                )
-                Log.e("FLUTTER_HEALTH::ERROR", Log.getStackTraceString(e))
+                // A single malformed stored record (e.g. a
+                // start>=end StepsRecord another app wrote under older
+                // validation) makes the SDK throw "startTime must be before
+                // endTime" while DESERIALIZING the read page, aborting the
+                // whole read. There is no way to skip just the bad record via
+                // readRecords, so the type returns empty here. For STEPS /
+                // ACTIVE_ENERGY the caller has a resilient aggregate path that
+                // does not deserialize per-record, so totals survive. Flag the
+                // known-corruption case at WARN (not a scary ERROR+stack) so it
+                // is legible; everything else keeps the full stack.
+                if (e is IllegalArgumentException &&
+                    e.message?.contains("startTime must be before endTime") == true
+                ) {
+                    Log.w(
+                        "FLUTTER_HEALTH::TRF",
+                        "Unable to return $dataType: a stored record could not be " +
+                            "deserialized (malformed start>=end record from another " +
+                            "app). Returning empty for this read.",
+                    )
+                } else {
+                    Log.i(
+                        "FLUTTER_HEALTH::ERROR",
+                        "Unable to return $dataType due to the following exception:"
+                    )
+                    Log.e("FLUTTER_HEALTH::ERROR", Log.getStackTraceString(e))
+                }
                 result.success(emptyList<Map<String, Any?>>()) // Return empty list instead of null
             }
         }
@@ -275,7 +320,7 @@ class HealthDataReader(
         val sessions = mutableListOf<ExerciseSessionRecord>()
         var request = ReadRecordsRequest(
             recordType = ExerciseSessionRecord::class,
-            timeRangeFilter = TimeRangeFilter.between(startTime, endTime),
+            timeRangeFilter = safeBetween("getDataByUUID.read", startTime, endTime),
         )
 
         var response = healthConnectClient.readRecords(request)
@@ -285,7 +330,7 @@ class HealthDataReader(
         while (!pageToken.isNullOrEmpty()) {
             request = ReadRecordsRequest(
                 recordType = ExerciseSessionRecord::class,
-                timeRangeFilter = TimeRangeFilter.between(startTime, endTime),
+                timeRangeFilter = safeBetween("getDataByUUID.page", startTime, endTime),
                 pageToken = pageToken,
             )
             response = healthConnectClient.readRecords(request)
@@ -413,7 +458,7 @@ class HealthDataReader(
                 HealthConstants.mapToAggregateMetric[dataType]?.let { metricClassType ->
                     val request = AggregateGroupByDurationRequest(
                         metrics = setOf(metricClassType),
-                        timeRangeFilter = TimeRangeFilter.between(startTime, endTime),
+                        timeRangeFilter = safeBetween("aggregate.$dataType", startTime, endTime),
                         timeRangeSlicer = Duration.ofSeconds(interval)
                     )
                     val response = healthConnectClient.aggregateGroupByDuration(request)
@@ -504,7 +549,7 @@ class HealthDataReader(
                 val response = healthConnectClient.aggregate(
                     AggregateRequest(
                         metrics = setOf(StepsRecord.COUNT_TOTAL),
-                        timeRangeFilter = TimeRangeFilter.between(startInstant, endInstant),
+                        timeRangeFilter = safeBetween("stepsAggregate", startInstant, endInstant),
                     ),
                 )
                 val stepsInInterval = response[StepsRecord.COUNT_TOTAL] ?: 0L
@@ -541,9 +586,10 @@ class HealthDataReader(
             try {
                 val request = ReadRecordsRequest(
                     recordType = StepsRecord::class,
-                    timeRangeFilter = TimeRangeFilter.between(
+                    timeRangeFilter = safeBetween(
+                        "stepsFiltered",
                         Instant.ofEpochMilli(start),
-                        Instant.ofEpochMilli(end)
+                        Instant.ofEpochMilli(end),
                     ),
                 )
                 val response = healthConnectClient.readRecords(request)
@@ -595,65 +641,91 @@ class HealthDataReader(
         for (rec in filteredRecords) {
             val record = rec as ExerciseSessionRecord
 
-            // Guard: Health Connect's TimeRangeFilter.between(start, end) throws
-            // IllegalArgumentException("startTime must be before endTime") for a
-            // zero- or negative-duration session. Without this, one malformed
-            // ExerciseSession makes the enrichment reads below throw; the caller's
-            // blanket catch then returns an empty list, so ALL workouts disappear
-            // — not just the bad record. Skip malformed records so valid workouts
-            // still load.
-            if (!record.startTime.isBefore(record.endTime)) {
+            // A session whose stored timestamps are non-ordered
+            // (zero-/negative-duration — the Garmin/older-SDK shape) must NOT be
+            // dropped; that silently loses a real workout. Normalize the window
+            // once and EMIT the record (with a positive duration). The enrichment
+            // reads below use this ordered window, so none of them throws and the
+            // blanket catch can't empty the whole batch.
+            val sessionWindow = orderWindow(record.startTime, record.endTime)
+            if (sessionWindow.corrected) {
                 Log.w(
-                    "FLUTTER_HEALTH::WARNING",
-                    "Skipping malformed workout ${record.metadata.id}: startTime " +
-                        "(${record.startTime}) is not before endTime (${record.endTime})"
+                    "FLUTTER_HEALTH::TRF",
+                    "[workout.session ${record.metadata.id}] corrected NON-ORDERED " +
+                        "session start=${record.startTime} end=${record.endTime} -> " +
+                        "${sessionWindow.start}..${sessionWindow.end} (emitting, not dropping)",
                 )
-                continue
             }
 
-            // Get distance data
-            val distanceRequest = healthConnectClient.readRecords(
-                ReadRecordsRequest(
-                    recordType = DistanceRecord::class,
-                    timeRangeFilter = TimeRangeFilter.between(
-                        record.startTime,
-                        record.endTime,
-                    ),
-                ),
-            )
+            // Enrichment reads: each is isolated in its own
+            // try/catch. Health Connect's SDK throws from a record's OWN
+            // constructor (e.g. `StepsRecord.<init>: startTime must be before
+            // endTime`) while DESERIALIZING a malformed record another app wrote
+            // under older/laxer validation — and that aborts the whole
+            // readRecords page. Without isolation, a single bad StepsRecord in a
+            // session's window empties EVERY workout in the batch (the blanket
+            // catch in getData returns []). Containing it here means the workout
+            // still emits, just missing the enrichment whose read failed.
+
             var totalDistance = 0.0
-            for (distanceRec in distanceRequest.records) {
-                totalDistance += distanceRec.distance.inMeters
+            try {
+                val distanceRequest = healthConnectClient.readRecords(
+                    ReadRecordsRequest(
+                        recordType = DistanceRecord::class,
+                        timeRangeFilter = safeBetween("workout.distance", sessionWindow.start, sessionWindow.end),
+                    ),
+                )
+                for (distanceRec in distanceRequest.records) {
+                    totalDistance += distanceRec.distance.inMeters
+                }
+            } catch (e: Exception) {
+                Log.w(
+                    "FLUTTER_HEALTH::TRF",
+                    "[workout.distance ${record.metadata.id}] enrichment read failed " +
+                        "(a stored record could not be deserialized); emitting workout " +
+                        "without distance. ${e.message}",
+                )
             }
 
-            // Get energy burned data
-            val energyBurnedRequest = healthConnectClient.readRecords(
-                ReadRecordsRequest(
-                    recordType = TotalCaloriesBurnedRecord::class,
-                    timeRangeFilter = TimeRangeFilter.between(
-                        record.startTime,
-                        record.endTime,
-                    ),
-                ),
-            )
             var totalEnergyBurned = 0.0
-            for (energyBurnedRec in energyBurnedRequest.records) {
-                totalEnergyBurned += energyBurnedRec.energy.inKilocalories
+            try {
+                val energyBurnedRequest = healthConnectClient.readRecords(
+                    ReadRecordsRequest(
+                        recordType = TotalCaloriesBurnedRecord::class,
+                        timeRangeFilter = safeBetween("workout.energy", sessionWindow.start, sessionWindow.end),
+                    ),
+                )
+                for (energyBurnedRec in energyBurnedRequest.records) {
+                    totalEnergyBurned += energyBurnedRec.energy.inKilocalories
+                }
+            } catch (e: Exception) {
+                Log.w(
+                    "FLUTTER_HEALTH::TRF",
+                    "[workout.energy ${record.metadata.id}] enrichment read failed " +
+                        "(a stored record could not be deserialized); emitting workout " +
+                        "without energy. ${e.message}",
+                )
             }
 
-            // Get steps data
-            val stepRequest = healthConnectClient.readRecords(
-                ReadRecordsRequest(
-                    recordType = StepsRecord::class,
-                    timeRangeFilter = TimeRangeFilter.between(
-                        record.startTime,
-                        record.endTime
-                    ),
-                ),
-            )
             var totalSteps = 0.0
-            for (stepRec in stepRequest.records) {
-                totalSteps += stepRec.count
+            try {
+                val stepRequest = healthConnectClient.readRecords(
+                    ReadRecordsRequest(
+                        recordType = StepsRecord::class,
+                        timeRangeFilter = safeBetween("workout.steps", sessionWindow.start, sessionWindow.end),
+                    ),
+                )
+                for (stepRec in stepRequest.records) {
+                    totalSteps += stepRec.count
+                }
+            } catch (e: Exception) {
+                Log.w(
+                    "FLUTTER_HEALTH::TRF",
+                    "[workout.steps ${record.metadata.id}] enrichment read failed " +
+                        "(a stored record could not be deserialized — a malformed " +
+                        "start>=end StepsRecord from another app); emitting workout " +
+                        "without step count. ${e.message}",
+                )
             }
 
             // Add final datapoint
@@ -672,8 +744,8 @@ class HealthDataReader(
                     "totalSteps" to if (totalSteps == 0.0) null else totalSteps,
                     "totalStepsUnit" to "COUNT",
                     "unit" to "MINUTES",
-                    "date_from" to record.startTime.toEpochMilli(),
-                    "date_to" to record.endTime.toEpochMilli(),
+                    "date_from" to sessionWindow.start.toEpochMilli(),
+                    "date_to" to sessionWindow.end.toEpochMilli(),
                     "source_id" to "",
                     "source_name" to record.metadata.dataOrigin.packageName,
                 ),
